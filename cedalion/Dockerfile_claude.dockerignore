@@ -1,0 +1,51 @@
+# Build context for the cedalion + Claude Code image.
+# COPY . /cedalion is the last layer, so anything listed here stays out of it.
+
+# NOTE: .git is deliberately NOT excluded.  pyproject.toml uses hatch-vcs, so
+# `pip install -e` derives the version from git metadata and fails without it
+# ("setuptools-scm was unable to detect version").
+.github
+.claude
+.vscode
+.idea
+
+CLAUDE.md
+pip_install_env.py
+run_claude.sh
+Dockerfile
+.dockerignore
+
+# session scratch / deliverables, not part of the package
+outputs/
+lr_asymmetry_report.md
+lr_asymmetry_reproduce.py
+
+# build + test artefacts
+docs/_build/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# python bytecode
+__pycache__/
+*.py[cod]
+
+# notebook checkpoints
+.ipynb_checkpoints/
+
+# large data that belongs in the cache volume, never in the image
+*.h5
+*.nii
+*.nii.gz
+*.mtx.gz
+*.snirf
+
+# added when the plain Dockerfile became cedalion-only
+Dockerfile_claude
+Dockerfile_claude.dockerignore
+raw/

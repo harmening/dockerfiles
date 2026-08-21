@@ -1,72 +1,124 @@
-### continuumio/miniconda3 but with debian:12-slim as base image
-FROM debian:12-slim
+# syntax=docker/dockerfile:1.7
+###############################################################################
+# cedalion dev environment + Claude Code CLI
+#
+# Build:  ./run_claude.sh --build
+# Run:    ./run_claude.sh
+#
+# Layer order matters here: the conda environment is built from
+# environment_dev.yml alone, *before* the source tree is copied.  Editing
+# cedalion source no longer invalidates the environment layer.
+###############################################################################
 
-ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+# environment_dev.yml declares conda-forge as its only channel, so miniforge is
+# the matching base: conda-forge by default, no Anaconda ToS question, and it
+# ships mamba for a much faster solve.
+# Pin this once you see which tag you got:  docker image inspect condaforge/miniforge3
+ARG CONDA_IMAGE=condaforge/miniforge3:latest
+FROM ${CONDA_IMAGE}
 
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# --- system packages ---------------------------------------------------------
+# libgl1 / libxrender1 / libxkbcommon0 / xvfb are for VTK + PyVista offscreen
+# rendering.  ripgrep and less are what Claude Code shells out to.
 # hadolint ignore=DL3008
 RUN apt-get update -q && \
-    apt-get install -q -y --no-install-recommends \
-        bzip2 \
+    apt-get install -y --no-install-recommends \
         ca-certificates \
+        curl \
         git \
+        gnupg \
+        less \
+        libgl1 \
         libglib2.0-0 \
         libsm6 \
         libxext6 \
+        libxi6 \
+        libxkbcommon0 \
         libxrender1 \
-        mercurial \
         openssh-client \
         procps \
-        subversion \
-        wget \
+        ripgrep \
+        vim \
+        xvfb \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-ENV PATH=/opt/conda/bin:$PATH
+# --- Node.js 22 LTS ----------------------------------------------------------
+# Node 20 left LTS maintenance in 2026.  Claude Code's floor is Node 18.
+# hadolint ignore=DL3008
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
-CMD [ "/bin/bash" ]
-
-# Leave these args here to better use the Docker build cache
-ARG CONDA_VERSION=py311_24.1.2-0
-
-RUN set -x && \
-    UNAME_M="$(uname -m)" && \
-    if [ "${UNAME_M}" = "x86_64" ]; then \
-        MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-${CONDA_VERSION}-Linux-x86_64.sh"; \
-        SHA256SUM="3f2e5498e550a6437f15d9cc8020d52742d0ba70976ee8fce4f0daefa3992d2e"; \
-    elif [ "${UNAME_M}" = "s390x" ]; then \
-        MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-${CONDA_VERSION}-Linux-s390x.sh"; \
-        SHA256SUM="0489909051fd9e2c9addfa5fbd531ccb7f8f2463ac47376b8854e5a09b1c4011"; \
-    elif [ "${UNAME_M}" = "aarch64" ]; then \
-        MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-${CONDA_VERSION}-Linux-aarch64.sh"; \
-        SHA256SUM="1e046ef2d9d47289db2491f103c81b0b4baf943a9234ac59bd5bca076c881d98"; \
-    fi && \
-    wget "${MINICONDA_URL}" -O miniconda.sh -q && \
-    echo "${SHA256SUM} miniconda.sh" > shasum && \
-    if [ "${CONDA_VERSION}" != "latest" ]; then sha256sum --check --status shasum; fi && \
-    mkdir -p /opt && \
-    bash miniconda.sh -b -p /opt/conda && \
-    rm miniconda.sh shasum && \
-    ln -s /opt/conda/etc/profile.d/conda.sh /etc/profile.d/conda.sh && \
-    echo ". /opt/conda/etc/profile.d/conda.sh" >> ~/.bashrc && \
-    echo "conda activate base" >> ~/.bashrc && \
+# --- conda environment -------------------------------------------------------
+# Only the spec file is copied, so this layer is cached until deps change.
+COPY environment_dev.yml /tmp/environment_dev.yml
+RUN (mamba env create -n cedalion -f /tmp/environment_dev.yml \
+        || conda env create -n cedalion -f /tmp/environment_dev.yml) && \
+    conda clean -afy && \
     find /opt/conda/ -follow -type f -name '*.a' -delete && \
-    find /opt/conda/ -follow -type f -name '*.js.map' -delete && \
-    /opt/conda/bin/conda clean -afy
+    find /opt/conda/ -follow -type f -name '*.js.map' -delete
 
+# Put the env on PATH so `python`, `pip` and `pytest` resolve without an
+# explicit `conda activate`.  This makes `docker exec` and `bash -c` work,
+# which `SHELL ["conda", "run", ...]` did not.
+ENV CONDA_DEFAULT_ENV=cedalion \
+    PATH=/opt/conda/envs/cedalion/bin:$PATH
 
+RUN echo "conda activate cedalion" >> /root/.bashrc
 
+# --- Claude Code CLI ---------------------------------------------------------
+# Installed into /opt/npm-global, which run_claude.sh mounts as a named volume.
+# That is what makes `claude update` survive `docker run --rm`.
+#
+# Bump CLAUDE_CACHE_BUST to force a fresh pull at build time:
+#   docker build --build-arg CLAUDE_CACHE_BUST=$(date +%s) ...
+ENV NPM_CONFIG_PREFIX=/opt/npm-global \
+    PATH=/opt/npm-global/bin:$PATH
 
-### cedalion 
-ADD . /cedalion
+ARG CLAUDE_CACHE_BUST=0
+# hadolint ignore=DL3016
+RUN mkdir -p /opt/npm-global && \
+    echo "cache-bust: ${CLAUDE_CACHE_BUST}" && \
+    npm install -g @anthropic-ai/claude-code@latest && \
+    npm cache clean --force
 
-# Create environment
-RUN apt-get update && apt-get install -qq -y \
-        libgl1 \
-    && cd /cedalion \
-    && conda env create -n cedalion -f environment_dev.yml 
+# --- cedalion source ---------------------------------------------------------
+# Last, so source edits only rebuild this layer.  At runtime the repo is
+# bind-mounted over /cedalion; the editable install points there, so your
+# working tree is what gets imported.
+COPY . /cedalion
+RUN pip install --no-cache-dir -e /cedalion && \
+    python -c "import cedalion; print('cedalion', cedalion.__version__)"
 
-# Make RUN commands to always use cedalion environment
-SHELL ["conda", "run", "-n", "cedalion", "/bin/bash", "-c"]
-    
-# Install cedalion
-RUN pip3 install -e /cedalion
+# --- entrypoint --------------------------------------------------------------
+RUN <<'EOF' cat > /usr/local/bin/entrypoint.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "${CLAUDE_UPDATE:-0}" = "1" ]; then
+    echo "updating Claude Code CLI..."
+    npm install -g @anthropic-ai/claude-code@latest >/dev/null 2>&1 \
+        || echo "  update failed, continuing with the installed version"
+fi
+
+printf 'cedalion  python %s | node %s | claude %s\n' \
+    "$(python -V 2>&1 | cut -d' ' -f2)" \
+    "$(node -v 2>/dev/null || echo '?')" \
+    "$(claude --version 2>/dev/null || echo 'NOT FOUND')"
+
+exec "$@"
+EOF
+
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+WORKDIR /cedalion
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["bash"]
