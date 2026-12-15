@@ -1,0 +1,162 @@
+# syntax=docker/dockerfile:1.7
+###############################################################################
+# FreeSurfer 8.2.0 + Python environment + Snakemake + Claude Code CLI
+#
+# Build:  ./run_claude.sh --build
+# Run:    ./run_claude.sh --project <project dir>      (see run_claude.sh -h)
+#
+# The official FreeSurfer image (Rocky Linux 8, x86_64) is used unmodified as
+# the base; this file only adds conda, the Python environment of
+# environment.yml, Node and the Claude Code CLI. The FreeSurfer licence is not
+# part of the image: run_claude.sh mounts it and sets FS_LICENSE.
+###############################################################################
+
+ARG FREESURFER_IMAGE=freesurfer/freesurfer:8.2.0
+# Same pin as the cedalion image.
+ARG CONDA_IMAGE=condaforge/miniforge3:26.3.2-3
+
+FROM ${CONDA_IMAGE} AS conda
+
+FROM ${FREESURFER_IMAGE}
+
+USER root
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# --- system packages ---------------------------------------------------------
+# git                                - version control inside the mounted checkout
+# less, ripgrep, vim, gnupg2, which  - what the Claude Code CLI shells out to
+# ripgrep comes from EPEL.
+RUN dnf install -y epel-release && \
+    dnf install -y --setopt=install_weak_deps=False \
+        ca-certificates \
+        curl \
+        git \
+        gnupg2 \
+        less \
+        openssh-clients \
+        procps-ng \
+        ripgrep \
+        vim-minimal \
+        which \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# --- Node.js 22 LTS ----------------------------------------------------------
+RUN curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - && \
+    dnf install -y nodejs && \
+    dnf clean all && \
+    rm -rf /var/cache/dnf
+
+# --- conda environment -------------------------------------------------------
+COPY --from=conda /opt/conda /opt/conda
+COPY environment.yml /opt/mrisegfs-build/environment.yml
+RUN /opt/conda/bin/conda env create -n mrisegfs -f /opt/mrisegfs-build/environment.yml && \
+    /opt/conda/bin/conda list -n mrisegfs --explicit > /opt/mrisegfs-build/conda-explicit.txt && \
+    /opt/conda/envs/mrisegfs/bin/pip freeze > /opt/mrisegfs-build/pip-freeze.txt && \
+    /opt/conda/bin/conda clean -afy
+
+# The environment goes before FreeSurfer on PATH, so python, pytest and
+# snakemake resolve to it. The package is imported from the mounted checkout.
+ENV CONDA_DEFAULT_ENV=mrisegfs \
+    PATH=/opt/conda/envs/mrisegfs/bin:${PATH} \
+    PYTHONPATH=/MRIsegmentation-FreeSurfer/src
+
+# FreeSurfer's Python tools must still run through fspython with the
+# environment first on PATH (mri_synthstrip -h exits 1 by design, so no use).
+RUN recon-all -version && \
+    { grep -q fspython "$(command -v mri_synthstrip)" \
+      || { head -n 20 "$(command -v mri_synthstrip)"; false; }; } && \
+    fspython -c "import surfa, torch" && \
+    python -c "import nibabel, numpy, rtree, scipy, seaborn, trimesh, yaml" && \
+    snakemake --version
+
+# --- Claude Code CLI ---------------------------------------------------------
+# Installed into /opt/npm-global, which run_claude.sh mounts as a named volume.
+# That is what makes `claude update` survive `docker run --rm`.
+#
+# Bump CLAUDE_CACHE_BUST to force a fresh pull at build time:
+#   docker build --build-arg CLAUDE_CACHE_BUST=$(date +%s) ...
+ENV NPM_CONFIG_PREFIX=/opt/npm-global \
+    PATH=/opt/npm-global/bin:${PATH}
+
+ARG CLAUDE_CACHE_BUST=0
+RUN mkdir -p /opt/npm-global && \
+    echo "cache-bust: ${CLAUDE_CACHE_BUST}" && \
+    npm install -g @anthropic-ai/claude-code@latest && \
+    npm cache clean --force
+
+# Claude Code resolves BOTH its state directory and .claude.json from
+# CLAUDE_CONFIG_DIR. run_claude.sh backs this path with a named volume, so the
+# atomic write-temp-then-rename that saves the config works. The host config is
+# mounted read-only (/claude-seed and /claude-seed.json) and is only ever read
+# from, by the seed step in the entrypoint below.
+ENV CLAUDE_CONFIG_DIR=/root/.claude
+
+# The checkout and the project folder are bind mounts owned by the host user,
+# while git here runs as root. Without the exemption git refuses them
+# ("dubious ownership").
+RUN git config --system --add safe.directory '*'
+
+# --- entrypoint --------------------------------------------------------------
+RUN <<'EOS' cat > /usr/local/bin/entrypoint.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-/root/.claude}"
+
+# First run against a fresh mrisegfs-claude-config volume: copy credentials and
+# settings across from the read-only host mount, so no re-login is needed.
+# Deliberately not the whole tree - projects/, sessions/ and history.jsonl stay
+# per-container.
+if [ ! -e "$CLAUDE_CONFIG_DIR/.claude.json" ] && [ -d /claude-seed ]; then
+    echo "seeding $CLAUDE_CONFIG_DIR from /claude-seed"
+    mkdir -p "$CLAUDE_CONFIG_DIR"
+    # CLAUDE.md and skills are normally live read-only mounts from the host
+    # (see run_claude.sh); the cp then fails on purpose and is ignored.
+    for item in .credentials.json settings.json CLAUDE.md commands plugins skills; do
+        if [ -e "/claude-seed/$item" ]; then
+            cp -a "/claude-seed/$item" "$CLAUDE_CONFIG_DIR/" 2>/dev/null || true
+        fi
+    done
+    # Only seed .claude.json if it parses; otherwise let Claude Code start
+    # from a fresh config.
+    if [ -f /claude-seed.json ] && \
+       node -e 'JSON.parse(require("fs").readFileSync("/claude-seed.json", "utf8"))' 2>/dev/null; then
+        cp /claude-seed.json "$CLAUDE_CONFIG_DIR/.claude.json"
+    else
+        echo "  host .claude.json missing or unparseable, starting fresh"
+    fi
+    chmod 600 "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null || true
+fi
+
+if [ "${CLAUDE_UPDATE:-0}" = "1" ]; then
+    echo "updating Claude Code CLI..."
+    npm install -g @anthropic-ai/claude-code@latest >/dev/null 2>&1 \
+        || echo "  update failed, continuing with the installed version"
+fi
+
+LICENCE="missing (FS_LICENSE=${FS_LICENSE:-unset})"
+[ -r "${FS_LICENSE:-}" ] && LICENCE="$FS_LICENSE"
+
+printf 'MRIsegmentation-FreeSurfer  freesurfer %s | licence %s | subjects %s | python %s | snakemake %s | node %s | claude %s\n' \
+    "$(cat "$FREESURFER_HOME/build-stamp.txt" 2>/dev/null || echo '?')" \
+    "$LICENCE" \
+    "${SUBJECTS_DIR:-unset}" \
+    "$(python -V 2>&1 | cut -d' ' -f2)" \
+    "$(snakemake --version 2>/dev/null || echo '?')" \
+    "$(node -v 2>/dev/null || echo '?')" \
+    "$(claude --version 2>/dev/null || echo 'NOT FOUND')"
+
+# exec, so that the command gets PID 1 and with it the TTY and signals such as
+# `docker stop`.
+exec "$@"
+EOS
+
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
+WORKDIR /MRIsegmentation-FreeSurfer
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["bash"]
