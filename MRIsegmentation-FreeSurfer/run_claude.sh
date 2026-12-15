@@ -5,7 +5,9 @@
 #   ./run_claude.sh                 interactive shell
 #   ./run_claude.sh claude          drop straight into Claude Code
 #   ./run_claude.sh --update        update the Claude Code CLI first (persists)
-#   ./run_claude.sh --build         rebuild the image (pulls the latest CLI)
+#   ./run_claude.sh --build         rebuild the image (pulls the latest CLI); the
+#                                   Python dependencies come from the pyproject.toml
+#                                   of the --repo checkout
 #   ./run_claude.sh --reset-config  discard the container's Claude config
 #   ./run_claude.sh pytest          run anything else in the environment
 #
@@ -99,11 +101,21 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# --- repository checkout -----------------------------------------------------
+REPO_DIR=${REPO_DIR:-$HOME/Projects/$REPO_NAME}
+if [ ! -d "$REPO_DIR/.git" ]; then
+    echo "no git checkout at $REPO_DIR" >&2
+    echo "use --repo DIR, or clone harmening/$REPO_NAME to that path" >&2
+    exit 1
+fi
+REPO_DIR=$(cd "$REPO_DIR" && pwd)
+
 if [ "$BUILD" = "1" ]; then
-    # The build context is this folder: Dockerfile_claude and environment.yml.
+    # Build context: this folder. Named context `repo`: the checkout, for its pyproject.toml.
     docker build \
         -t "$IMAGE" \
         --build-arg CLAUDE_CACHE_BUST="$(date +%s)" \
+        --build-context repo="$REPO_DIR" \
         -f "$HERE/Dockerfile_claude" \
         "$HERE" "$@"
     # A named volume is filled from the image only while it is empty, so an
@@ -114,15 +126,6 @@ if [ "$BUILD" = "1" ]; then
         || true
     exit 0
 fi
-
-# --- repository checkout -----------------------------------------------------
-REPO_DIR=${REPO_DIR:-$HOME/Projects/$REPO_NAME}
-if [ ! -d "$REPO_DIR/.git" ]; then
-    echo "no git checkout at $REPO_DIR" >&2
-    echo "use --repo DIR, or clone harmening/$REPO_NAME to that path" >&2
-    exit 1
-fi
-REPO_DIR=$(cd "$REPO_DIR" && pwd)
 
 # --- project folder, raw/ read-only on top -----------------------------------
 PROJECT_MOUNTS=()

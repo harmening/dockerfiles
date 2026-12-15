@@ -6,9 +6,11 @@
 # Run:    ./run_claude.sh --project <project dir>      (see run_claude.sh -h)
 #
 # The official FreeSurfer image (Rocky Linux 8, x86_64) is used unmodified as
-# the base; this file only adds conda, the Python environment of
-# environment.yml, Node and the Claude Code CLI. The FreeSurfer licence is not
-# part of the image: run_claude.sh mounts it and sets FS_LICENSE.
+# the base; this file adds conda, Python with the dependencies declared in the
+# repository's pyproject.toml (plus its test and workflow extras), Node and the
+# Claude Code CLI. The repository comes in as the named build context `repo`
+# (run_claude.sh passes it). The FreeSurfer licence is not part of the image:
+# run_claude.sh mounts it and sets FS_LICENSE.
 ###############################################################################
 
 ARG FREESURFER_IMAGE=freesurfer/freesurfer:8.2.0
@@ -52,9 +54,11 @@ RUN curl -fsSL https://rpm.nodesource.com/setup_22.x | bash - && \
 
 # --- conda environment -------------------------------------------------------
 COPY --from=conda /opt/conda /opt/conda
-COPY environment.yml /opt/mrisegfs-build/environment.yml
-RUN /opt/conda/bin/conda env create -n mrisegfs -f /opt/mrisegfs-build/environment.yml && \
-    /opt/conda/bin/conda list -n mrisegfs --explicit > /opt/mrisegfs-build/conda-explicit.txt && \
+COPY --from=repo pyproject.toml /opt/mrisegfs-build/pyproject.toml
+RUN /opt/conda/bin/conda create -y -q -n mrisegfs -c conda-forge --override-channels python=3.12 pip && \
+    /opt/conda/envs/mrisegfs/bin/python -c "import tomllib; project = tomllib.load(open('/opt/mrisegfs-build/pyproject.toml', 'rb'))['project']; extras = project['optional-dependencies']; print('\n'.join(project['dependencies'] + extras['test'] + extras['workflow']))" \
+        > /opt/mrisegfs-build/requirements.txt && \
+    /opt/conda/envs/mrisegfs/bin/pip install --no-cache-dir -r /opt/mrisegfs-build/requirements.txt ruff rtree trimesh matplotlib seaborn && \
     /opt/conda/envs/mrisegfs/bin/pip freeze > /opt/mrisegfs-build/pip-freeze.txt && \
     /opt/conda/bin/conda clean -afy
 
