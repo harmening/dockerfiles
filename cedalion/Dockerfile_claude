@@ -2,15 +2,17 @@
 ###############################################################################
 # cedalion development environment + Claude Code CLI
 #
-# Build:  ./run_claude.sh --build
-# Run:    ./run_claude.sh
+# Build:  ./run_claude.sh --cedalion <checkout> --build
+# Run:    ./run_claude.sh --project <project dir>      (see run_claude.sh -h)
+#
+# The build context is a cedalion checkout; this file stays outside it.
 #
 # This is the plain Dockerfile in the repo root plus Node, the Claude Code CLI
 # and a config directory that survives `docker run --rm`. Keep the two in sync:
 # everything that is not Claude-specific should read the same in both.
 #
 # Optional photon transport solver (see install_nirfaster.sh):
-#   ./run_claude.sh --build --build-arg INSTALL_NIRFASTER=CPU
+#   ./run_claude.sh --cedalion <checkout> --build --build-arg INSTALL_NIRFASTER=CPU
 ###############################################################################
 
 # environment_dev.yml declares conda-forge as its only channel, so miniforge is
@@ -29,6 +31,7 @@ ENV LANG=C.UTF-8 \
 # --- system packages ---------------------------------------------------------
 # git          - hatch-vcs derives cedalion's version from it during the install
 # libgl*/libx* - runtime libraries of VTK and pyvista
+# libopengl0   - needed by pymeshlab's meshing plugins (decimation)
 # xvfb, xauth  - offscreen rendering. xvfb-run needs xauth, which the xvfb
 #                package only recommends and which --no-install-recommends
 #                therefore skips.
@@ -46,6 +49,7 @@ RUN apt-get update -q && \
         libgl1-mesa-dri \
         libglib2.0-0 \
         libglx-mesa0 \
+        libopengl0 \
         libsm6 \
         libxext6 \
         libxi6 \
@@ -83,6 +87,12 @@ COPY workflows ./workflows
 RUN conda env create -n cedalion -f environment_dev.yml && \
     conda clean -afy && \
     find /opt/conda/ -follow -type f -name '*.a' -delete
+
+# Fingerprint of the environment file this image was built from. At runtime a
+# different checkout is bind-mounted over /cedalion; comparing its
+# environment_dev.yml against this hash tells whether the image needs a rebuild.
+RUN mkdir -p /opt/cedalion-build && \
+    sha256sum environment_dev.yml | cut -d' ' -f1 > /opt/cedalion-build/environment_dev.sha256
 
 # Put the environment first on PATH, so that python/pip/pytest also resolve in
 # non-interactive calls such as `docker exec` and `./run_claude.sh pytest`.
@@ -129,9 +139,27 @@ ENV CLAUDE_CONFIG_DIR=/root/.claude
 # --no-deps matters: pyproject lists the full dependency set, and without it pip
 # re-resolves ~40 packages as wheels on top of the conda environment (pip
 # opencv-python over conda opencv, vtk wheels over conda vtk).
+#
+# hatchling and hatch-vcs are installed into the environment as well (normally
+# they only exist in pip's throwaway build environment), so that the entrypoint
+# can redo the editable install offline with --no-build-isolation.
 COPY . .
-RUN pip install --no-cache-dir -e . --no-deps && \
+RUN pip install --no-cache-dir hatchling hatch-vcs && \
+    pip install --no-cache-dir -e . --no-deps && \
     python -c "import cedalion; print('cedalion', cedalion.__version__)"
+
+# Commit and date of the source the image was built from, next to the
+# environment fingerprint above.
+#
+# safe.directory: /cedalion and the project folder are bind mounts owned by the
+# host user, while git here runs as root. Without the exemption git refuses
+# them ("dubious ownership"), and with it hatch-vcs and every git call fail.
+#
+# _version.py is kept as a last-resort fallback for the entrypoint, see there.
+RUN (git rev-parse HEAD 2>/dev/null || echo unknown) > /opt/cedalion-build/commit && \
+    date -u +%Y-%m-%dT%H:%M:%SZ > /opt/cedalion-build/date && \
+    cp src/cedalion/_version.py /opt/cedalion-build/_version.py && \
+    git config --system --add safe.directory '*'
 
 # Optional: NIRFASTer, the photon propagator used by cedalion.dot.forward_model
 # that also runs on the CPU.
@@ -164,9 +192,11 @@ DISPLAY="${DISPLAY:-:99}"
 if [ ! -e "$CLAUDE_CONFIG_DIR/.claude.json" ] && [ -d /claude-seed ]; then
     echo "seeding $CLAUDE_CONFIG_DIR from /claude-seed"
     mkdir -p "$CLAUDE_CONFIG_DIR"
-    for item in .credentials.json settings.json CLAUDE.md commands plugins; do
+    # CLAUDE.md and skills are normally live read-only mounts from the host
+    # (see run_claude.sh); the cp then fails on purpose and is ignored.
+    for item in .credentials.json settings.json CLAUDE.md commands plugins skills; do
         if [ -e "/claude-seed/$item" ]; then
-            cp -a "/claude-seed/$item" "$CLAUDE_CONFIG_DIR/" || true
+            cp -a "/claude-seed/$item" "$CLAUDE_CONFIG_DIR/" 2>/dev/null || true
         fi
     done
     # On the host, .claude.json sits next to ~/.claude rather than inside it,
@@ -181,6 +211,33 @@ if [ ! -e "$CLAUDE_CONFIG_DIR/.claude.json" ] && [ -d /claude-seed ]; then
         echo "  host .claude.json missing or unparseable, starting fresh"
     fi
     chmod 600 "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null || true
+fi
+
+# src/cedalion/_version.py is generated by hatch-vcs during `pip install -e`
+# and is gitignored. The build wrote it into the image's /cedalion, but at
+# runtime a host checkout is bind-mounted over that path, and a fresh checkout
+# does not have the file: `import cedalion` then dies with
+# "No module named 'cedalion._version'". So it is (re)generated here, into the
+# mounted checkout, when it is missing or names a commit other than HEAD.
+# Offline first; then with pip's isolated build (needs the network); then the
+# copy saved at build time, whose version string may be stale but imports.
+VERSION_FILE=/cedalion/src/cedalion/_version.py
+if [ -f /cedalion/pyproject.toml ]; then
+    HEAD_SHORT=$(git -C /cedalion rev-parse --short=7 HEAD 2>/dev/null || true)
+    NEED_VERSION=0
+    if [ ! -f "$VERSION_FILE" ]; then
+        NEED_VERSION=1
+    elif [ -n "$HEAD_SHORT" ] && grep -q '+g' "$VERSION_FILE" \
+         && ! grep -q "+g${HEAD_SHORT}" "$VERSION_FILE"; then
+        NEED_VERSION=1
+    fi
+    if [ "$NEED_VERSION" = "1" ]; then
+        echo "generating $VERSION_FILE for the mounted checkout"
+        pip install -q --no-deps --no-build-isolation -e /cedalion >/tmp/version-install.log 2>&1 \
+            || pip install -q --no-deps -e /cedalion >>/tmp/version-install.log 2>&1 \
+            || { echo "  editable install failed (see /tmp/version-install.log), using the build-time copy"; \
+                 cp /opt/cedalion-build/_version.py "$VERSION_FILE" 2>/dev/null || true; }
+    fi
 fi
 
 if [ "${CLAUDE_UPDATE:-0}" = "1" ]; then
